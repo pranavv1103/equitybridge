@@ -20,6 +20,7 @@ from app.identity import (
     VerificationConflict,
 )
 from app.ledger import IdempotencyConflict, InsufficientFunds, JournalEntry, LedgerService
+from app.settlement import SettlementService
 from app.trading import InsufficientShares, InvestorNotVerified, OrderNotFound, OrderService
 
 
@@ -38,6 +39,7 @@ identity_service = IdentityService(
 )
 ledger_service = LedgerService(DATABASE_PATH)
 order_service = OrderService(DATABASE_PATH, ledger_service)
+settlement_service = SettlementService(DATABASE_PATH, ledger_service)
 
 
 @asynccontextmanager
@@ -387,6 +389,44 @@ def order_trades(
         return {"items": order_service.list_trades(investor.id, order_id)}
     except OrderNotFound as error:
         raise HTTPException(status_code=404, detail="Order not found") from error
+
+
+@app.get("/api/admin/settlements")
+def settlement_queue(
+    _: Annotated[Investor, Depends(administrator)],
+    state: Literal["pending", "retry", "settled", "dead_letter"] | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, list[dict[str, object]]]:
+    return {"items": settlement_service.list_jobs(state=state, limit=limit, offset=offset)}
+
+
+@app.post("/api/admin/settlements/process")
+def process_settlements(
+    _: Annotated[Investor, Depends(administrator)],
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, object]:
+    return {"items": settlement_service.process_pending(limit=limit)}
+
+
+@app.post("/api/admin/settlements/{trade_id}/retry")
+def retry_settlement(
+    trade_id: str,
+    _: Annotated[Investor, Depends(administrator)],
+) -> dict[str, object]:
+    try:
+        return settlement_service.retry_dead_letter(trade_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="Settlement job not found") from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.get("/api/admin/reconciliation")
+def reconciliation_report(
+    _: Annotated[Investor, Depends(administrator)],
+) -> dict[str, object]:
+    return settlement_service.reconcile()
 
 
 @app.get("/api/companies")

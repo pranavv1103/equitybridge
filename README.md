@@ -4,7 +4,7 @@ EquityBridge is a simulated private-markets marketplace built to explore the eng
 
 ## Current delivery
 
-The marketplace is backed by a persistent SQLite catalog served by FastAPI. Search, sector filtering, stable sorting, pagination, and company detail lookup are implemented. Investor registration and sign-in use PBKDF2 password hashes and short-lived HMAC-signed sessions; the browser receives an HttpOnly cookie. Admin access is controlled by a server-side email allowlist and supports simulated verification, funding, and share allocation. Verified investors can place buy/sell limit orders, cancel open orders, inspect positions and trades, and exercise deterministic price-time matching with partial fills. Cash reservations and double-entry journal movements are atomic with order fills. All companies, funds, prices, and share allocations are synthetic; asynchronous settlement and reconciliation remain open work.
+The marketplace is backed by a persistent SQLite catalog served by FastAPI. Search, sector filtering, stable sorting, pagination, and company detail lookup are implemented. Investor registration and sign-in use PBKDF2 password hashes and short-lived HMAC-signed sessions; the browser receives an HttpOnly cookie. Admin access is controlled by a server-side email allowlist and supports simulated verification, funding, share allocation, settlement review, retries, and reconciliation. Verified investors can place buy/sell limit orders, cancel open orders, inspect positions and trades, and exercise deterministic price-time matching with partial fills. Cash is posted into a clearing account at match time; a durable settlement job later transfers seller proceeds and share ownership exactly once. All companies, funds, prices, and share allocations are synthetic.
 
 ## Architecture
 
@@ -19,9 +19,13 @@ flowchart LR
     API --> Matching[Order and matching service]
     Matching --> Orders[SQLite order book and positions]
     Matching --> Ledger[Ledger journal and reservations]
+    Matching --> Outbox[SQLite settlement outbox]
+    Worker[One-shot settlement worker] --> Outbox
+    Worker --> Ledger
+    Worker --> Orders
 ```
 
-SQLite keeps local setup reproducible without cloud credentials or an external database. The ledger derives balances from journal entries; `BEGIN IMMEDIATE` serializes cash and share reservation, matching, position transfer, and trade recording in one local transaction. SQLite is a single-node simulation store, not a production multi-node financial datastore. Fills are synchronous simulated settlement; durable asynchronous settlement, dead-letter recovery, and reconciliation are not yet implemented. See [ADR-001](docs/adr/001-initial-architecture.md), [ADR-002](docs/adr/002-ledger-and-reservations.md), [ADR-003](docs/adr/003-investor-identity.md), and [ADR-004](docs/adr/004-order-matching.md).
+SQLite keeps local setup reproducible without cloud credentials or an external database. The ledger derives balances from journal entries; `BEGIN IMMEDIATE` serializes matching, clearing entries, positions, and outbox writes. Settlement jobs are durable, idempotent, retry with bounded exponential delay, and move to a dead-letter state after repeated failures. Admins can process due jobs, manually requeue dead letters, and view cash/share reconciliation. Run one worker batch with `cd backend && .venv/bin/python -m app.settlement_worker`. This local worker is a runnable queue consumer, not an AWS SQS integration; SQLite remains a single-node demo store and production queue/storage adapters are future work. See ADR-001 through ADR-005 for the trade-offs.
 
 ## Run locally
 

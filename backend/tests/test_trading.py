@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +9,7 @@ import app.main as main
 from app.database import connect, initialize_database
 from app.identity import IdentityService
 from app.ledger import InsufficientFunds, JournalEntry, LedgerService
+from app.settlement import SettlementService
 from app.trading import IdempotencyConflict, InsufficientShares, InvestorNotVerified, OrderService
 
 
@@ -22,10 +24,14 @@ def api_client(tmp_path, monkeypatch):
     )
     ledger = LedgerService(database_path)
     order_service = OrderService(database_path, ledger)
+    settlement_service = SettlementService(database_path, ledger)
+    settlement_service = SettlementService(database_path, ledger)
     monkeypatch.setattr(main, "DATABASE_PATH", database_path)
     monkeypatch.setattr(main, "identity_service", identity)
     monkeypatch.setattr(main, "ledger_service", ledger)
     monkeypatch.setattr(main, "order_service", order_service)
+    monkeypatch.setattr(main, "settlement_service", settlement_service)
+    monkeypatch.setattr(main, "settlement_service", settlement_service)
     with TestClient(main.app) as client:
         yield client
 
@@ -196,8 +202,21 @@ def test_http_order_flow_funds_matches_and_transfers_positions(api_client: TestC
     trades = api_client.get(
         f"/api/orders/{bid.json()['order_id']}/trades", headers=buyer_headers
     ).json()["items"]
+    assert trades[0]["settlement_status"] == "pending"
+    denied = api_client.get("/api/admin/settlements", headers=buyer_headers)
+    settlement_run = api_client.post(
+        "/api/admin/settlements/process", headers=admin_headers
+    )
+    reconciliation = api_client.get(
+        "/api/admin/reconciliation", headers=admin_headers
+    )
     positions = api_client.get("/api/portfolio/positions", headers=buyer_headers).json()["items"]
     balance = api_client.get("/api/portfolio/balance", headers=buyer_headers).json()
+    assert denied.status_code == 403
+    assert settlement_run.status_code == 200
+    assert settlement_run.json()["items"][0]["state"] == "settled"
+    assert reconciliation.status_code == 200
+    assert reconciliation.json()["balanced"] is True
     assert trades[0]["price_cents"] == 500
     assert positions[0]["total_shares"] == 1
     assert balance["available_cents"] == 9_500
@@ -240,3 +259,98 @@ def test_insufficient_buying_power_does_not_create_an_order(tmp_path) -> None:
         service.place_order(buyer.id, "NSTAR", "buy", 1_000, 101, "too-large-bid")
 
     assert service.list_orders(buyer.id) == []
+
+
+def test_trade_settlement_is_pending_and_redelivery_transfers_once(tmp_path) -> None:
+    service, ledger, buyer, sellers = setup_market(tmp_path)
+    seller = sellers[0]
+    settlements = SettlementService(service.database_path, ledger)
+    service.place_order(seller.id, "NSTAR", "sell", 500, 1, "settle-ask")
+    buy_order = service.place_order(buyer.id, "NSTAR", "buy", 600, 1, "settle-bid")
+    trade = service.list_trades(buyer.id, buy_order["order_id"])[0]
+
+    assert trade["settlement_status"] == "pending"
+    assert service.list_positions(buyer.id) == []
+    assert ledger.balance_cents("settlement-clearing") == 500
+    assert ledger.balance_cents(f"investor:{seller.id}:USD") == 0
+
+    first = settlements.settle_trade(trade["trade_id"])
+    replay = settlements.settle_trade(trade["trade_id"])
+
+    assert first["state"] == "settled"
+    assert replay["state"] == "settled"
+    assert service.list_positions(buyer.id)[0]["total_shares"] == 1
+    assert ledger.balance_cents(f"investor:{seller.id}:USD") == 500
+    assert ledger.balance_cents("settlement-clearing") == 0
+
+
+def test_failed_settlement_retries_without_partial_transfer_and_reconciles(tmp_path) -> None:
+    service, ledger, buyer, sellers = setup_market(tmp_path)
+    seller = sellers[0]
+    settlement = SettlementService(service.database_path, ledger, retry_base_seconds=2)
+    service.place_order(seller.id, "NSTAR", "sell", 500, 1, "retry-ask")
+    buy_order = service.place_order(buyer.id, "NSTAR", "buy", 600, 1, "retry-bid")
+    trade = service.list_trades(buyer.id, buy_order["order_id"])[0]
+    now = datetime.now(timezone.utc)
+
+    failed = settlement.settle_trade(trade["trade_id"], fail_before_commit=True, now=now)
+
+    assert failed["state"] == "retry"
+    assert failed["attempt_count"] == 1
+    assert ledger.balance_cents("settlement-clearing") == 500
+    assert ledger.balance_cents(f"investor:{seller.id}:USD") == 0
+    assert service.list_positions(buyer.id) == []
+    assert service.list_positions(seller.id)[0]["reserved_shares"] == 1
+
+    results = settlement.process_pending(now=now + timedelta(seconds=3))
+    replay = settlement.process_pending(now=now + timedelta(seconds=4))
+    reconciliation = settlement.reconcile()
+
+    assert results[0]["state"] == "settled"
+    assert replay == []
+    assert ledger.balance_cents(f"investor:{seller.id}:USD") == 500
+    assert service.list_positions(buyer.id)[0]["total_shares"] == 1
+    assert reconciliation["balanced"] is True
+
+
+def test_settlement_dead_letter_can_be_manually_requeued(tmp_path) -> None:
+    service, ledger, buyer, sellers = setup_market(tmp_path)
+    settlement = SettlementService(
+        service.database_path, ledger, max_attempts=2, retry_base_seconds=1
+    )
+    service.place_order(sellers[0].id, "NSTAR", "sell", 500, 1, "dead-letter-ask")
+    buy_order = service.place_order(buyer.id, "NSTAR", "buy", 500, 1, "dead-letter-bid")
+    trade = service.list_trades(buyer.id, buy_order["order_id"])[0]
+    now = datetime.now(timezone.utc)
+
+    settlement.settle_trade(trade["trade_id"], fail_before_commit=True, now=now)
+    failed_again = settlement.settle_trade(
+        trade["trade_id"], fail_before_commit=True, now=now + timedelta(seconds=2)
+    )
+    assert failed_again["state"] == "dead_letter"
+    assert failed_again["attempt_count"] == 2
+
+    requeued = settlement.retry_dead_letter(trade["trade_id"], now=now + timedelta(seconds=3))
+    settled = settlement.settle_trade(trade["trade_id"], now=now + timedelta(seconds=3))
+
+    assert requeued["state"] == "retry"
+    assert settled["state"] == "settled"
+
+
+def test_concurrent_settlement_redelivery_transfers_cash_and_shares_once(tmp_path) -> None:
+    service, ledger, buyer, sellers = setup_market(tmp_path)
+    seller = sellers[0]
+    settlement = SettlementService(service.database_path, ledger)
+    service.place_order(seller.id, "NSTAR", "sell", 500, 1, "concurrent-settle-ask")
+    buy_order = service.place_order(
+        buyer.id, "NSTAR", "buy", 500, 1, "concurrent-settle-bid"
+    )
+    trade = service.list_trades(buyer.id, buy_order["order_id"])[0]
+
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        results = list(executor.map(lambda _: settlement.settle_trade(trade["trade_id"]), range(10)))
+
+    assert all(result["state"] == "settled" for result in results)
+    assert ledger.balance_cents(f"investor:{seller.id}:USD") == 500
+    assert ledger.balance_cents("settlement-clearing") == 0
+    assert service.list_positions(buyer.id)[0]["total_shares"] == 1
