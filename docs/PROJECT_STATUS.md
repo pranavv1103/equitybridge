@@ -21,8 +21,8 @@ Updated: 2026-12-06
 - Backend tests: 44 passed, including readiness, metrics, security headers, rate limits, concurrent reservations and share orders, matching, settlement redelivery/failure recovery/dead-letter, reconciliation, CORS, token tampering, and HTTP workflows.
 - Frontend ESLint and production build: passed with Next.js 16.5.0.
 - `npm audit` and `pip-audit`: zero known vulnerabilities after patching Next.js and pytest.
-- GitHub Actions: passed on the initial `main` baseline and all merged feature PRs, including settlement commit `c0eb259`.
-- The backend suite reports one upstream Starlette/httpx deprecation warning from its test client.
+- GitHub Actions: passed on the initial `main` baseline and all merged feature PRs, including the operational hardening merge `913b4d2`.
+- Local Python 3.14 reports upstream Starlette/httpx and SlowAPI deprecation warnings; CI checks pass.
 - Production-browser checks completed synthetic admin funding, investor buy fill, sell-order reservation, portfolio balance/position updates, and valid order date rendering.
 - Production-browser settlement processing moved a pending $35.00 clearing balance to $0.00 and reported balanced cash with no share discrepancies.
 - Settlement worker CLI smoke test processed an isolated empty database successfully; local failure injection, retry, dead-letter recovery, and duplicate delivery are covered by tests.
@@ -41,10 +41,10 @@ Updated: 2026-12-06
 
 ## Open work
 
-- Extend observability with distributed tracing/production metrics export and measured performance checks (#7).
+- Add distributed tracing, alerting, and measured performance baselines (#7).
 - Replace the local SQLite settlement queue with a production queue/database adapter and add deployment artifacts, stronger end-to-end coverage, and a stored recruiter-facing screenshot.
 
 ## Next
 
 1. Replace the local SQLite settlement outbox with a production queue/database adapter while preserving deterministic tests.
-2. Add infrastructure/deployment artifacts and save a current recruiter-facing screenshot.
+2. Add infrastructure/deployment artifacts, distributed tracing/alerting, measured performance baselines, and a stored recruiter-facing screenshot.
