@@ -4,7 +4,7 @@ EquityBridge is a simulated private-markets marketplace built to explore the eng
 
 ## Current delivery
 
-The marketplace is backed by a persistent SQLite catalog served by FastAPI. Search, sector filtering, stable sorting, pagination, and company detail lookup are implemented. Investor registration and sign-in use PBKDF2 password hashes and short-lived HMAC-signed sessions; the browser receives an HttpOnly cookie. Admin access is controlled by a server-side email allowlist and supports simulated verification, funding, share allocation, settlement review, retries, and reconciliation. Verified investors can place buy/sell limit orders, cancel open orders, inspect positions and trades, and exercise deterministic price-time matching with partial fills. Cash is posted into a clearing account at match time; a durable settlement job later transfers seller proceeds and share ownership exactly once. All companies, funds, prices, and share allocations are synthetic.
+The marketplace is backed by a persistent SQLite catalog served by FastAPI. Search, sector filtering, stable sorting, pagination, and company detail lookup are implemented. Investor registration and sign-in use PBKDF2 password hashes and short-lived HMAC-signed sessions; the browser receives an HttpOnly cookie. Admin access is controlled by a server-side email allowlist and supports simulated verification, funding, share allocation, settlement review, retries, and reconciliation. Verified investors can place buy/sell limit orders, cancel open orders, inspect positions and trades, and exercise deterministic price-time matching with partial fills. Cash is posted into a clearing account at match time; a durable settlement job later transfers seller proceeds and share ownership exactly once. The API also exposes database readiness and Prometheus request metrics and rate-limits login/registration. All companies, funds, prices, and share allocations are synthetic.
 
 ## Architecture
 
@@ -23,9 +23,12 @@ flowchart LR
     Worker[One-shot settlement worker] --> Outbox
     Worker --> Ledger
     Worker --> Orders
+    API --> Metrics[Prometheus metrics and readiness]
 ```
 
 SQLite keeps local setup reproducible without cloud credentials or an external database. The ledger derives balances from journal entries; `BEGIN IMMEDIATE` serializes matching, clearing entries, positions, and outbox writes. Settlement jobs are durable, idempotent, retry with bounded exponential delay, and move to a dead-letter state after repeated failures. Admins can process due jobs, manually requeue dead letters, and view cash/share reconciliation. Run one worker batch with `cd backend && .venv/bin/python -m app.settlement_worker`. This local worker is a runnable queue consumer, not an AWS SQS integration; SQLite remains a single-node demo store and production queue/storage adapters are future work. See ADR-001 through ADR-005 for the trade-offs.
+
+Operational endpoints are `/api/health` (liveness), `/api/health/ready` (SQLite schema readiness), and `/api/metrics` (Prometheus request counts and latency). API responses include baseline browser security headers. Login and registration are rate-limited per client IP. Local mode uses in-memory counters; set `RATE_LIMIT_STORAGE_URI` to a Redis URL for shared state across processes.
 
 ## Run locally
 
@@ -57,14 +60,16 @@ For simulated administrator access, set `ADMIN_EMAILS` to a comma-separated allo
 
 ```bash
 cd backend && .venv/bin/python -m pytest -q
+cd backend && .venv/bin/pip-audit -r requirements.txt
 cd frontend && npm run lint && npm run build && npm audit
 ```
 
-GitHub Actions runs backend tests and frontend lint/build plus dependency audit on pushes to `main` and pull requests.
+Install the audit CLI in the backend virtual environment with `python -m pip install pip-audit`. GitHub Actions runs Python dependency auditing and backend tests, plus frontend lint/build and npm audit, on pushes to `main` and pull requests.
 
 ## Project status and backlog
 
 See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for delivered scope, current checks, open work, and next steps. The issue backlog is in [GitHub Issues](https://github.com/pranavv1103/equitybridge/issues).
+See [ADR-006](docs/adr/006-operational-hardening.md) for readiness, metrics, security headers, and rate-limit storage trade-offs.
 
 ## AI-assisted development disclosure
 
