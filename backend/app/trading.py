@@ -37,6 +37,11 @@ class OrderService:
         self.database_path = Path(database_path)
         self.ledger = ledger
         self.initialize()
+        self.ledger.create_account(
+            "settlement-clearing",
+            "Simulated settlement clearing",
+            normal_balance="credit",
+        )
 
     def initialize(self) -> None:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -113,6 +118,8 @@ class OrderService:
                         quantity INTEGER NOT NULL CHECK (quantity > 0),
                         price_cents INTEGER NOT NULL CHECK (price_cents > 0),
                         ledger_transaction_id TEXT NOT NULL UNIQUE REFERENCES ledger_transactions(transaction_id),
+                        settlement_status TEXT NOT NULL DEFAULT 'pending' CHECK (settlement_status IN ('pending', 'settled')),
+                        settled_at TEXT,
                         created_at TEXT NOT NULL
                     )
                     """
@@ -122,6 +129,32 @@ class OrderService:
                 )
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS ix_trades_seller ON trades(seller_id, trade_sequence DESC)"
+                )
+                trade_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(trades)")
+                }
+                if "settlement_status" not in trade_columns:
+                    connection.execute(
+                        "ALTER TABLE trades ADD COLUMN settlement_status TEXT NOT NULL DEFAULT 'settled'"
+                    )
+                if "settled_at" not in trade_columns:
+                    connection.execute("ALTER TABLE trades ADD COLUMN settled_at TEXT")
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS settlement_jobs (
+                        trade_id TEXT PRIMARY KEY REFERENCES trades(trade_id),
+                        state TEXT NOT NULL CHECK (state IN ('pending', 'retry', 'settled', 'dead_letter')),
+                        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+                        next_attempt_at TEXT NOT NULL,
+                        last_error TEXT,
+                        settlement_transaction_id TEXT UNIQUE REFERENCES ledger_transactions(transaction_id),
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_settlement_jobs_due ON settlement_jobs(state, next_attempt_at, created_at)"
                 )
 
     def grant_shares(
@@ -356,8 +389,8 @@ class OrderService:
                 raise OrderNotFound("Order not found")
             rows = connection.execute(
                 """
-                SELECT trade_id, buy_order_id, sell_order_id, buyer_id, seller_id,
-                       company_symbol, quantity, price_cents, created_at
+                  SELECT trade_id, buy_order_id, sell_order_id, buyer_id, seller_id,
+                      company_symbol, quantity, price_cents, settlement_status, settled_at, created_at
                 FROM trades
                 WHERE buy_order_id = ? OR sell_order_id = ?
                 ORDER BY trade_sequence
@@ -422,14 +455,13 @@ class OrderService:
                 buy_order["limit_price_cents"] * new_buy_remaining,
             )
             buy_wallet = f"investor:{buy_order['investor_id']}:USD"
-            sell_wallet = f"investor:{sell_order['investor_id']}:USD"
             ledger_transaction_id = self.ledger.post_transaction_in_transaction(
                 connection,
                 transaction_idempotency_key,
                 f"Simulated {buy_order['company_symbol']} trade",
                 [
                     JournalEntry(buy_wallet, "debit", transaction_amount),
-                    JournalEntry(sell_wallet, "credit", transaction_amount),
+                    JournalEntry("settlement-clearing", "credit", transaction_amount),
                 ],
             )
             if new_buy_remaining == 0:
@@ -438,13 +470,6 @@ class OrderService:
                     (ledger_transaction_id, buy_order["cash_reservation_id"]),
                 )
 
-            self._transfer_shares_on(
-                connection,
-                sell_order["investor_id"],
-                buy_order["investor_id"],
-                buy_order["company_symbol"],
-                quantity,
-            )
             self._update_remaining_on(connection, buy_order, new_buy_remaining)
             self._update_remaining_on(
                 connection, sell_order, sell_order["remaining_quantity"] - quantity
@@ -454,8 +479,8 @@ class OrderService:
                 INSERT INTO trades (
                     trade_id, idempotency_key, buy_order_id, sell_order_id,
                     buyer_id, seller_id, company_symbol, quantity, price_cents,
-                    ledger_transaction_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ledger_transaction_id, settlement_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                 """,
                 (
                     trade_id, transaction_idempotency_key, buy_order["order_id"],
@@ -463,6 +488,10 @@ class OrderService:
                     sell_order["investor_id"], buy_order["company_symbol"],
                     quantity, execution_price, ledger_transaction_id, now_text,
                 ),
+            )
+            connection.execute(
+                "INSERT INTO settlement_jobs (trade_id, state, next_attempt_at) VALUES (?, 'pending', ?)",
+                (trade_id, now_text),
             )
 
     def _expire_open_orders_on(self, connection: sqlite3.Connection, now_text: str) -> None:

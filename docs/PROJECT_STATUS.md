@@ -12,16 +12,19 @@ Updated: 2026-12-06
 - Implemented investor registration/login, PBKDF2 password storage, signed short-lived sessions, server-assigned admin roles, simulated verification submission/review, and audit records.
 - Implemented simulated buy/sell limit orders, deterministic price-time matching, partial fills, cancellation, expiration, cash/share holds, and order/trade/portfolio APIs.
 - Added a browser order ticket and portfolio view for balances, positions, order status, and cancellation.
+- Added a durable SQLite settlement outbox, idempotent settlement worker, bounded retries/dead letters, admin processing/retry controls, and cash/share reconciliation.
 
 ## Validation
 
 - Runtime availability and Git identity verified locally.
-- Backend tests: 35 passed, including concurrent reservations and share orders, price-time matching, partial fills, cancellation, expiration, idempotency, held-fund protection, CORS preflight, token tampering, role enforcement, verification audit, and HTTP order-flow cases.
+- Backend tests: 39 passed, including concurrent reservations and share orders, price-time matching, partial fills, cancellation, expiration, idempotency, settlement redelivery, failure/retry/dead-letter recovery, reconciliation, CORS preflight, token tampering, role enforcement, verification audit, and HTTP order-flow cases.
 - Frontend ESLint and production build: passed with Next.js 16.5.0.
 - `npm audit`: zero vulnerabilities after upgrading the Next.js line and removing unused CSS tooling.
-- GitHub Actions: passed on the initial `main` baseline, ledger PR, and investor-access merge. Order-matching branch CI is pending.
+- GitHub Actions: passed on the initial `main` baseline, ledger PR, investor-access merge, and order-matching merge. Settlement branch CI is pending.
 - The backend suite reports one upstream Starlette/httpx deprecation warning from its test client.
 - Production-browser checks completed synthetic admin funding, investor buy fill, sell-order reservation, portfolio balance/position updates, and valid order date rendering.
+- Production-browser settlement processing moved a pending $35.00 clearing balance to $0.00 and reported balanced cash with no share discrepancies.
+- Settlement worker CLI smoke test processed an isolated empty database successfully; local failure injection, retry, dead-letter recovery, and duplicate delivery are covered by tests.
 - No performance or application security benchmark has been run. Dependency audit is not a full security assessment.
 
 ## Decisions
@@ -36,11 +39,10 @@ Updated: 2026-12-06
 
 ## Open work
 
-- Durable settlement, retries, and reconciliation (#6).
 - Extend CI with security checks, operational telemetry, and measured performance checks (#7).
-- Add database migrations, deployable artifacts, stronger end-to-end coverage, and a stored recruiter-facing screenshot.
+- Replace the local SQLite settlement queue with a production queue/database adapter and add deployment artifacts, stronger end-to-end coverage, and a stored recruiter-facing screenshot.
 
 ## Next
 
-1. Push the order-matching branch, verify CI, and close issue #5 after merge.
-2. Implement durable asynchronous settlement and reconciliation before presenting fills as operationally complete.
+1. Push the settlement branch, verify CI, and close issue #6 after merge.
+2. Plan a production SQS/database adapter without weakening the local deterministic tests.

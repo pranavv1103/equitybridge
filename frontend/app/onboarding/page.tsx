@@ -17,6 +17,21 @@ type AuthResponse = {
   investor: Investor;
 };
 
+type SettlementJob = {
+  trade_id: string;
+  state: "pending" | "retry" | "settled" | "dead_letter";
+  attempt_count: number;
+  next_attempt_at: string;
+  last_error: string | null;
+};
+
+type ReconciliationReport = {
+  pending_cash_cents: number;
+  clearing_cash_cents: number;
+  share_discrepancies: { investor_id: string; company_symbol: string; expected_reserved_shares: number; actual_reserved_shares: number }[];
+  balanced: boolean;
+};
+
 const apiBase = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -45,6 +60,9 @@ function VerificationStatus({ label, status }: { label: string; status: string }
 export default function OnboardingPage() {
   const [investor, setInvestor] = useState<Investor | null>(null);
   const [investors, setInvestors] = useState<Investor[]>([]);
+  const [settlementJobs, setSettlementJobs] = useState<SettlementJob[]>([]);
+  const [reconciliation, setReconciliation] = useState<ReconciliationReport | null>(null);
+  const [adminRefresh, setAdminRefresh] = useState(0);
   const [mode, setMode] = useState<"login" | "register">("register");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -69,13 +87,22 @@ export default function OnboardingPage() {
   useEffect(() => {
     if (investor?.role !== "admin") return;
     let active = true;
-    request<{ items: Investor[] }>("/api/admin/investors")
-      .then((response) => { if (active) setInvestors(response.items); })
+    Promise.all([
+      request<{ items: Investor[] }>("/api/admin/investors"),
+      request<{ items: SettlementJob[] }>("/api/admin/settlements"),
+      request<ReconciliationReport>("/api/admin/reconciliation"),
+    ])
+      .then(([investorResponse, jobResponse, report]) => {
+        if (!active) return;
+        setInvestors(investorResponse.items);
+        setSettlementJobs(jobResponse.items);
+        setReconciliation(report);
+      })
       .catch((requestError: unknown) => {
         if (active && requestError instanceof Error) setError(requestError.message);
       });
     return () => { active = false; };
-  }, [investor?.id, investor?.role]);
+  }, [investor?.id, investor?.role, adminRefresh]);
 
   async function submitCredentials(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -130,12 +157,44 @@ export default function OnboardingPage() {
     }
   }
 
+  async function processSettlements() {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await request<{ items: SettlementJob[] }>("/api/admin/settlements/process", { method: "POST" });
+      setNotice(`Processed ${result.items.length} settlement job${result.items.length === 1 ? "" : "s"}.`);
+      setAdminRefresh((value) => value + 1);
+    } catch (requestError: unknown) {
+      setError(requestError instanceof Error ? requestError.message : "Unable to process settlements.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function retrySettlement(tradeId: string) {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await request<SettlementJob>(`/api/admin/settlements/${tradeId}/retry`, { method: "POST" });
+      setNotice("Settlement job returned to the retry queue.");
+      setAdminRefresh((value) => value + 1);
+    } catch (requestError: unknown) {
+      setError(requestError instanceof Error ? requestError.message : "Unable to retry settlement.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function signOut() {
     setBusy(true);
     try {
       await request<void>("/api/auth/logout", { method: "POST" });
       setInvestor(null);
       setInvestors([]);
+      setSettlementJobs([]);
+      setReconciliation(null);
       setNotice("You are signed out.");
     } catch (requestError: unknown) {
       setError(requestError instanceof Error ? requestError.message : "Unable to sign out.");
@@ -187,6 +246,25 @@ export default function OnboardingPage() {
                     </article>
                   ))}
                   {investors.filter((item) => item.role !== "admin").length === 0 && <p className="empty-queue">No investor accounts yet.</p>}
+                  <div className="settlement-operations">
+                    <div className="section-heading"><div><h3>Settlement operations</h3><p>Durable simulated trade processing</p></div><span className={`reconciliation-state ${reconciliation?.balanced ? "balanced" : "attention"}`}><i />{reconciliation?.balanced ? "Balanced" : "Review"}</span></div>
+                    <div className="reconciliation-strip">
+                      <div><span>Pending cash</span><strong>{new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format((reconciliation?.pending_cash_cents ?? 0) / 100)}</strong></div>
+                      <div><span>Clearing cash</span><strong>{new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format((reconciliation?.clearing_cash_cents ?? 0) / 100)}</strong></div>
+                      <div><span>Share discrepancies</span><strong>{reconciliation?.share_discrepancies.length ?? "--"}</strong></div>
+                    </div>
+                    <button className="process-settlements" onClick={processSettlements} disabled={busy}>Process due settlements</button>
+                    {settlementJobs.filter((job) => job.state !== "settled").map((job) => (
+                      <article className="settlement-row" key={job.trade_id}>
+                        <div><strong>{job.trade_id.slice(0, 12)}</strong><span>Next attempt {new Date(job.next_attempt_at).toLocaleString()}</span></div>
+                        <span className={`settlement-state ${job.state}`}>{job.state.replace("_", " ")}</span>
+                        <span className="settlement-attempts">{job.attempt_count} attempts</span>
+                        {job.state === "dead_letter" && <button className="review-button reject" disabled={busy} onClick={() => retrySettlement(job.trade_id)}>Retry</button>}
+                        {job.last_error && <small className="settlement-error">{job.last_error}</small>}
+                      </article>
+                    ))}
+                    {settlementJobs.every((job) => job.state === "settled") && <p className="empty-queue">No pending settlement jobs.</p>}
+                  </div>
                 </div>
               ) : (
                 <>
