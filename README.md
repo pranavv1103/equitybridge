@@ -4,7 +4,7 @@ EquityBridge is a simulated private-markets marketplace built to explore the eng
 
 ## Current delivery
 
-The marketplace is backed by a persistent SQLite catalog served by FastAPI. Search, sector filtering, stable sorting, pagination, company detail lookup, health checks, and API tests are implemented. An internal financial service now provides balanced journal posting, idempotency, available-balance checks, concurrent reservations, release, and capture. It is not exposed as an HTTP trading API. Authentication, matching, portfolios, and settlement remain open work in [GitHub Issues](https://github.com/pranavv1103/equitybridge/issues).
+The marketplace is backed by a persistent SQLite catalog served by FastAPI. Search, sector filtering, stable sorting, pagination, company detail lookup, health checks, and API tests are implemented. Investor registration and sign-in use PBKDF2 password hashes and short-lived HMAC-signed sessions; the browser receives an HttpOnly cookie. A server-configured email allowlist controls admin access to the simulated verification review queue. An internal financial service provides balanced journal posting, idempotency, available-balance checks, concurrent reservations, release, and capture, but is not exposed as an HTTP trading API. Matching, portfolios, and settlement remain open work in [GitHub Issues](https://github.com/pranavv1103/equitybridge/issues).
 
 ## Architecture
 
@@ -14,9 +14,11 @@ flowchart LR
     API --> Store[SQLite catalog]
     API --> Seed[Synthetic seed dataset]
     Ledger[Internal ledger service] --> Journal[SQLite journal and holds]
+    Browser -->|HttpOnly session cookie| Identity[Identity and verification API]
+    Identity --> Investors[SQLite investor and audit tables]
 ```
 
-SQLite keeps local setup reproducible without cloud credentials or an external database. The internal ledger derives balances from journal entries and uses immediate write transactions to serialize local reservation decisions. SQLite is not a production financial datastore, and no order endpoints are exposed. See [ADR-001](docs/adr/001-initial-architecture.md) and [ADR-002](docs/adr/002-ledger-and-reservations.md) for the trade-offs.
+SQLite keeps local setup reproducible without cloud credentials or an external database. The internal ledger derives balances from journal entries and uses immediate write transactions to serialize local reservation decisions. SQLite is not a production financial datastore, and no order endpoints are exposed. See [ADR-001](docs/adr/001-initial-architecture.md), [ADR-002](docs/adr/002-ledger-and-reservations.md), and [ADR-003](docs/adr/003-investor-identity.md) for the trade-offs.
 
 ## Run locally
 
@@ -41,6 +43,8 @@ NEXT_PUBLIC_API_URL=http://localhost:8000 npm run dev
 ```
 
 Open `http://localhost:3000`. FastAPI's interactive API documentation is at `http://localhost:8000/docs`. The SQLite database is created under `backend/data/` on first API startup and is ignored by Git.
+
+For simulated administrator access, set `ADMIN_EMAILS` to a comma-separated allowlist before starting the API. Set `AUTH_SECRET` to a random value of at least 32 characters for stable sessions across restarts; when omitted, a process-local random key is generated and existing sessions expire on restart. Set `APP_ENV=production` only behind HTTPS so session cookies receive the `Secure` flag. These controls do not make the application suitable for real investor onboarding or securities activity.
 
 ## Verify
 

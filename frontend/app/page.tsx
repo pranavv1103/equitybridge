@@ -113,7 +113,7 @@ export default function MarketplacePage() {
       <section className="main-panel" id="market">
         <header className="topbar">
           <div className="breadcrumb"><span>Explore</span><span className="breadcrumb-slash">/</span><strong>Marketplace</strong></div>
-          <div className="topbar-right"><span className="market-status"><i /> Market data updated today</span><button className="profile-button" aria-label="Investor profile">PT</button></div>
+          <div className="topbar-right"><span className="market-status"><i /> Synthetic sample data</span><a className="profile-link" href="/onboarding">Sign in</a></div>
         </header>
 
         <div className="page-content">
