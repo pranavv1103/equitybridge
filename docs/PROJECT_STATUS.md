@@ -13,19 +13,20 @@ Updated: 2026-12-06
 - Implemented simulated buy/sell limit orders, deterministic price-time matching, partial fills, cancellation, expiration, cash/share holds, and order/trade/portfolio APIs.
 - Added a browser order ticket and portfolio view for balances, positions, order status, and cancellation.
 - Added a durable SQLite settlement outbox, idempotent settlement worker, bounded retries/dead letters, admin processing/retry controls, and cash/share reconciliation.
+- Added database readiness, Prometheus request metrics, baseline security headers, per-IP auth rate limits, Python/npm dependency audits, and ADR-006.
 
 ## Validation
 
 - Runtime availability and Git identity verified locally.
-- Backend tests: 39 passed, including concurrent reservations and share orders, price-time matching, partial fills, cancellation, expiration, idempotency, settlement redelivery, failure/retry/dead-letter recovery, reconciliation, CORS preflight, token tampering, role enforcement, verification audit, and HTTP order-flow cases.
+- Backend tests: 44 passed, including readiness, metrics, security headers, rate limits, concurrent reservations and share orders, matching, settlement redelivery/failure recovery/dead-letter, reconciliation, CORS, token tampering, and HTTP workflows.
 - Frontend ESLint and production build: passed with Next.js 16.5.0.
-- `npm audit`: zero vulnerabilities after upgrading the Next.js line and removing unused CSS tooling.
+- `npm audit` and `pip-audit`: zero known vulnerabilities after patching Next.js and pytest.
 - GitHub Actions: passed on the initial `main` baseline and all merged feature PRs, including settlement commit `c0eb259`.
 - The backend suite reports one upstream Starlette/httpx deprecation warning from its test client.
 - Production-browser checks completed synthetic admin funding, investor buy fill, sell-order reservation, portfolio balance/position updates, and valid order date rendering.
 - Production-browser settlement processing moved a pending $35.00 clearing balance to $0.00 and reported balanced cash with no share discrepancies.
 - Settlement worker CLI smoke test processed an isolated empty database successfully; local failure injection, retry, dead-letter recovery, and duplicate delivery are covered by tests.
-- No performance or application security benchmark has been run. Dependency audit is not a full security assessment.
+- No performance or full application security benchmark has been run. Dependency audits do not cover all runtime risks.
 
 ## Decisions
 
@@ -36,13 +37,14 @@ Updated: 2026-12-06
 - Derive simulated balances from balanced journal entries and keep holds separate from posted entries; details are in ADR-002.
 - Allow only the explicit local frontend origins on ports 3000 and 3001; the alternate-port regression is tracked in issue #9 and PR #8.
 - Match by best price, then insertion sequence; execute at the resting order's limit price. A single SQLite write transaction covers fills, journal posting, position transfer, and remaining holds.
+- Use per-IP auth rate limits with in-memory storage locally; production multi-process deployments must configure Redis-backed storage.
 
 ## Open work
 
-- Extend CI with security checks, operational telemetry, and measured performance checks (#7).
+- Extend observability with distributed tracing/production metrics export and measured performance checks (#7).
 - Replace the local SQLite settlement queue with a production queue/database adapter and add deployment artifacts, stronger end-to-end coverage, and a stored recruiter-facing screenshot.
 
 ## Next
 
 1. Replace the local SQLite settlement outbox with a production queue/database adapter while preserving deterministic tests.
-2. Extend CI with security/observability checks, add infrastructure/deployment artifacts, and save a current recruiter-facing screenshot.
+2. Add infrastructure/deployment artifacts and save a current recruiter-facing screenshot.

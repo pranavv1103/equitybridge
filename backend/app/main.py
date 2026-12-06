@@ -1,15 +1,21 @@
 import logging
 import os
-from contextlib import asynccontextmanager
+import sqlite3
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, SecretStr
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
-from app.database import get_company, initialize_database, list_companies, list_sectors
+from app.database import connect, get_company, initialize_database, list_companies, list_sectors
 from app.identity import (
     AccountAlreadyExists,
     AuthenticationFailed,
@@ -26,6 +32,22 @@ from app.trading import InsufficientShares, InvestorNotVerified, OrderNotFound, 
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("equitybridge.api")
+limiter = Limiter(
+    key_func=get_remote_address,
+    default_limits=[],
+    storage_uri=os.getenv("RATE_LIMIT_STORAGE_URI", "memory://"),
+    headers_enabled=True,
+)
+HTTP_REQUESTS = Counter(
+    "equitybridge_http_requests_total",
+    "HTTP requests served by the EquityBridge API",
+    ("method", "path", "status"),
+)
+HTTP_REQUEST_DURATION = Histogram(
+    "equitybridge_http_request_duration_seconds",
+    "HTTP request duration in seconds",
+    ("method", "path"),
+)
 DATABASE_PATH = Path(
     os.getenv(
         "DATABASE_PATH",
@@ -58,6 +80,8 @@ app = FastAPI(
     description="Synthetic private-company marketplace API. No real securities or funds.",
     lifespan=lifespan,
 )
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 allowed_origins = [
     origin.strip()
@@ -73,6 +97,23 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
+
+
+@app.middleware("http")
+async def observe_and_secure_responses(request: Request, call_next):
+    start = perf_counter()
+    response = await call_next(request)
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", request.url.path)
+    HTTP_REQUESTS.labels(request.method, route_path, str(response.status_code)).inc()
+    HTTP_REQUEST_DURATION.labels(request.method, route_path).observe(perf_counter() - start)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if os.getenv("APP_ENV", "development").lower() == "production":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -160,8 +201,32 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/health/ready")
+def readiness() -> dict[str, str]:
+    try:
+        with closing(connect(DATABASE_PATH)) as connection:
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+    except sqlite3.Error as error:
+        raise HTTPException(status_code=503, detail="Database is not ready") from error
+    required_tables = {"companies", "investors", "ledger_accounts", "orders", "settlement_jobs"}
+    if not required_tables.issubset(tables):
+        raise HTTPException(status_code=503, detail="Database schema is not ready")
+    return {"status": "ready", "database": "ok"}
+
+
+@app.get("/api/metrics", include_in_schema=False)
+def metrics() -> Response:
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.post("/api/auth/register", status_code=201)
-def register(payload: Credentials, response: Response) -> dict[str, object]:
+@limiter.limit(os.getenv("AUTH_REGISTER_RATE_LIMIT", "30/minute"))
+def register(request: Request, payload: Credentials, response: Response) -> dict[str, object]:
     try:
         investor, token = identity_service.register(
             payload.email, payload.password.get_secret_value()
@@ -174,7 +239,8 @@ def register(payload: Credentials, response: Response) -> dict[str, object]:
 
 
 @app.post("/api/auth/login")
-def login(payload: Credentials, response: Response) -> dict[str, object]:
+@limiter.limit(os.getenv("AUTH_LOGIN_RATE_LIMIT", "20/minute"))
+def login(request: Request, payload: Credentials, response: Response) -> dict[str, object]:
     try:
         investor, token = identity_service.authenticate(
             payload.email, payload.password.get_secret_value()
