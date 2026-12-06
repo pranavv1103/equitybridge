@@ -36,7 +36,9 @@ app = FastAPI(
 
 allowed_origins = [
     origin.strip()
-    for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:3000").split(",")
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS", "http://localhost:3000,http://localhost:3001"
+    ).split(",")
     if origin.strip()
 ]
 app.add_middleware(

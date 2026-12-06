@@ -4,7 +4,7 @@ EquityBridge is a simulated private-markets marketplace built to explore the eng
 
 ## Current delivery
 
-The first vertical slice is a persistent SQLite company catalog served by FastAPI and consumed by a responsive Next.js marketplace. Search, sector filtering, stable sorting, pagination, company detail lookup, health checks, and automated API tests are implemented. Authentication, portfolio, trading, and settlement are not implemented yet; they are tracked in [GitHub Issues](https://github.com/pranavv1103/equitybridge/issues).
+The marketplace is backed by a persistent SQLite catalog served by FastAPI. Search, sector filtering, stable sorting, pagination, company detail lookup, health checks, and API tests are implemented. An internal financial service now provides balanced journal posting, idempotency, available-balance checks, concurrent reservations, release, and capture. It is not exposed as an HTTP trading API. Authentication, matching, portfolios, and settlement remain open work in [GitHub Issues](https://github.com/pranavv1103/equitybridge/issues).
 
 ## Architecture
 
@@ -13,9 +13,10 @@ flowchart LR
     Browser[Next.js investor interface] -->|HTTP GET /api| API[FastAPI]
     API --> Store[SQLite catalog]
     API --> Seed[Synthetic seed dataset]
+    Ledger[Internal ledger service] --> Journal[SQLite journal and holds]
 ```
 
-SQLite keeps the initial catalog reproducible without cloud credentials or an external database. It is not being treated as a financial transaction store. Orders will not be enabled until there is an append-only double-entry ledger, transactional reservations, idempotency, and concurrency coverage. See [ADR-001](docs/adr/001-initial-architecture.md) for the initial trade-offs.
+SQLite keeps local setup reproducible without cloud credentials or an external database. The internal ledger derives balances from journal entries and uses immediate write transactions to serialize local reservation decisions. SQLite is not a production financial datastore, and no order endpoints are exposed. See [ADR-001](docs/adr/001-initial-architecture.md) and [ADR-002](docs/adr/002-ledger-and-reservations.md) for the trade-offs.
 
 ## Run locally
 
@@ -48,7 +49,7 @@ cd backend && .venv/bin/python -m pytest -q
 cd frontend && npm run lint && npm run build && npm audit
 ```
 
-GitHub Actions runs the backend suite and frontend lint/build on pushes to `main` and pull requests.
+GitHub Actions runs the backend suite and frontend lint/build plus dependency audit on pushes to `main` and pull requests.
 
 ## Project status and backlog
 
