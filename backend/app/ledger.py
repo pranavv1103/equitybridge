@@ -145,53 +145,65 @@ class LedgerService:
         with closing(connect(self.database_path)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                replay = self._find_replay(connection, idempotency_key, normalized)
-                if replay:
-                    connection.commit()
-                    return replay
-
-                account_ids = {entry.account_id for entry in normalized}
-                placeholders = ",".join("?" for _ in account_ids)
-                accounts = connection.execute(
-                    f"SELECT account_id, normal_balance, allow_overdraft FROM ledger_accounts WHERE account_id IN ({placeholders})",
-                    tuple(account_ids),
-                ).fetchall()
-                if len(accounts) != len(account_ids):
-                    raise ValueError("Every journal entry must reference an existing account")
-
-                entries_by_account: dict[str, list[JournalEntry]] = defaultdict(list)
-                for entry in normalized:
-                    entries_by_account[entry.account_id].append(entry)
-                for account in accounts:
-                    account_id = account["account_id"]
-                    balance = self._balance_on(connection, account_id, account["normal_balance"])
-                    delta = sum(
-                        entry.amount_cents
-                        if entry.side == account["normal_balance"]
-                        else -entry.amount_cents
-                        for entry in entries_by_account[account_id]
-                    )
-                    active_holds = self._active_holds_on(connection, account_id)
-                    if not account["allow_overdraft"] and balance + delta < active_holds:
-                        raise InsufficientFunds("Transaction would spend reserved or unavailable funds")
-
-                transaction_id = uuid4().hex
-                connection.execute(
-                    "INSERT INTO ledger_transactions (transaction_id, idempotency_key, description) VALUES (?, ?, ?)",
-                    (transaction_id, idempotency_key, description),
-                )
-                connection.executemany(
-                    "INSERT INTO ledger_entries (transaction_id, account_id, side, amount_cents) VALUES (?, ?, ?, ?)",
-                    [
-                        (transaction_id, entry.account_id, entry.side, entry.amount_cents)
-                        for entry in normalized
-                    ],
+                transaction_id = self.post_transaction_in_transaction(
+                    connection, idempotency_key, description, normalized
                 )
                 connection.commit()
                 return transaction_id
             except Exception:
                 connection.rollback()
                 raise
+
+    def post_transaction_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        idempotency_key: str,
+        description: str,
+        entries: Sequence[JournalEntry],
+    ) -> str:
+        normalized = self._validate_transaction(idempotency_key, description, entries)
+        replay = self._find_replay(connection, idempotency_key, normalized)
+        if replay:
+            return replay
+
+        account_ids = {entry.account_id for entry in normalized}
+        placeholders = ",".join("?" for _ in account_ids)
+        accounts = connection.execute(
+            f"SELECT account_id, normal_balance, allow_overdraft FROM ledger_accounts WHERE account_id IN ({placeholders})",
+            tuple(account_ids),
+        ).fetchall()
+        if len(accounts) != len(account_ids):
+            raise ValueError("Every journal entry must reference an existing account")
+
+        entries_by_account: dict[str, list[JournalEntry]] = defaultdict(list)
+        for entry in normalized:
+            entries_by_account[entry.account_id].append(entry)
+        for account in accounts:
+            account_id = account["account_id"]
+            balance = self._balance_on(connection, account_id, account["normal_balance"])
+            delta = sum(
+                entry.amount_cents
+                if entry.side == account["normal_balance"]
+                else -entry.amount_cents
+                for entry in entries_by_account[account_id]
+            )
+            active_holds = self._active_holds_on(connection, account_id)
+            if not account["allow_overdraft"] and balance + delta < active_holds:
+                raise InsufficientFunds("Transaction would spend reserved or unavailable funds")
+
+        transaction_id = uuid4().hex
+        connection.execute(
+            "INSERT INTO ledger_transactions (transaction_id, idempotency_key, description) VALUES (?, ?, ?)",
+            (transaction_id, idempotency_key, description),
+        )
+        connection.executemany(
+            "INSERT INTO ledger_entries (transaction_id, account_id, side, amount_cents) VALUES (?, ?, ?, ?)",
+            [
+                (transaction_id, entry.account_id, entry.side, entry.amount_cents)
+                for entry in normalized
+            ],
+        )
+        return transaction_id
 
     def balance_cents(self, account_id: str) -> int:
         with closing(connect(self.database_path)) as connection:
@@ -205,37 +217,11 @@ class LedgerService:
             return balance - self._active_holds_on(connection, account_id)
 
     def reserve(self, account_id: str, amount_cents: int, idempotency_key: str) -> str:
-        self._validate_amount(amount_cents)
-        if not idempotency_key.strip():
-            raise ValueError("Idempotency key is required")
-
         with closing(connect(self.database_path)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                existing = connection.execute(
-                    "SELECT reservation_id, account_id, amount_cents FROM fund_reservations WHERE idempotency_key = ?",
-                    (idempotency_key,),
-                ).fetchone()
-                if existing:
-                    if existing["account_id"] != account_id or existing["amount_cents"] != amount_cents:
-                        raise IdempotencyConflict("Reservation key was used with different details")
-                    connection.commit()
-                    return existing["reservation_id"]
-
-                account = self._account_on(connection, account_id)
-                balance = self._balance_on(connection, account_id, account["normal_balance"])
-                held = self._active_holds_on(connection, account_id)
-                if not account["allow_overdraft"] and amount_cents > balance - held:
-                    raise InsufficientFunds("Reservation exceeds available funds")
-
-                reservation_id = uuid4().hex
-                connection.execute(
-                    """
-                    INSERT INTO fund_reservations (
-                        reservation_id, idempotency_key, account_id, amount_cents, state
-                    ) VALUES (?, ?, ?, ?, 'active')
-                    """,
-                    (reservation_id, idempotency_key, account_id, amount_cents),
+                reservation_id = self.reserve_in_transaction(
+                    connection, account_id, amount_cents, idempotency_key
                 )
                 connection.commit()
                 return reservation_id
@@ -243,28 +229,104 @@ class LedgerService:
                 connection.rollback()
                 raise
 
+    def reserve_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        account_id: str,
+        amount_cents: int,
+        idempotency_key: str,
+    ) -> str:
+        self._validate_amount(amount_cents)
+        if not idempotency_key.strip():
+            raise ValueError("Idempotency key is required")
+
+        existing = connection.execute(
+            "SELECT reservation_id, account_id, amount_cents FROM fund_reservations WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+        if existing:
+            if existing["account_id"] != account_id or existing["amount_cents"] != amount_cents:
+                raise IdempotencyConflict("Reservation key was used with different details")
+            return existing["reservation_id"]
+
+        account = self._account_on(connection, account_id)
+        balance = self._balance_on(connection, account_id, account["normal_balance"])
+        held = self._active_holds_on(connection, account_id)
+        if not account["allow_overdraft"] and amount_cents > balance - held:
+            raise InsufficientFunds("Reservation exceeds available funds")
+
+        reservation_id = uuid4().hex
+        connection.execute(
+            """
+            INSERT INTO fund_reservations (
+                reservation_id, idempotency_key, account_id, amount_cents, state
+            ) VALUES (?, ?, ?, ?, 'active')
+            """,
+            (reservation_id, idempotency_key, account_id, amount_cents),
+        )
+        return reservation_id
+
     def release_reservation(self, reservation_id: str) -> str:
         with closing(connect(self.database_path)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                reservation = connection.execute(
-                    "SELECT state FROM fund_reservations WHERE reservation_id = ?",
-                    (reservation_id,),
-                ).fetchone()
-                if reservation is None:
-                    raise KeyError("Reservation not found")
-                if reservation["state"] == "active":
-                    connection.execute(
-                        "UPDATE fund_reservations SET state = 'released', released_at = CURRENT_TIMESTAMP WHERE reservation_id = ?",
-                        (reservation_id,),
-                    )
-                elif reservation["state"] != "released":
-                    raise InvalidReservationState("Only active reservations can be released")
+                result = self.release_reservation_in_transaction(connection, reservation_id)
                 connection.commit()
-                return "released"
+                return result
             except Exception:
                 connection.rollback()
                 raise
+
+    def release_reservation_in_transaction(
+        self, connection: sqlite3.Connection, reservation_id: str
+    ) -> str:
+        reservation = connection.execute(
+            "SELECT state FROM fund_reservations WHERE reservation_id = ?",
+            (reservation_id,),
+        ).fetchone()
+        if reservation is None:
+            raise KeyError("Reservation not found")
+        if reservation["state"] == "active":
+            connection.execute(
+                "UPDATE fund_reservations SET state = 'released', released_at = CURRENT_TIMESTAMP WHERE reservation_id = ?",
+                (reservation_id,),
+            )
+        elif reservation["state"] != "released":
+            raise InvalidReservationState("Only active reservations can be released")
+        return "released"
+
+    def resize_reservation_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        reservation_id: str,
+        amount_cents: int,
+        consumption_transaction_id: str | None = None,
+    ) -> None:
+        if isinstance(amount_cents, bool) or not isinstance(amount_cents, int) or amount_cents < 0:
+            raise ValueError("Reservation amount cannot be negative")
+        reservation = connection.execute(
+            "SELECT state FROM fund_reservations WHERE reservation_id = ?",
+            (reservation_id,),
+        ).fetchone()
+        if reservation is None:
+            raise KeyError("Reservation not found")
+        if reservation["state"] != "active":
+            raise InvalidReservationState("Only active reservations can be resized")
+        if amount_cents == 0:
+            connection.execute(
+                """
+                UPDATE fund_reservations
+                SET state = 'consumed', consumed_at = CURRENT_TIMESTAMP,
+                    consumption_transaction_id = ?
+                WHERE reservation_id = ?
+                """,
+                (consumption_transaction_id, reservation_id),
+            )
+            return
+        connection.execute(
+            "UPDATE fund_reservations SET amount_cents = ? WHERE reservation_id = ?",
+            (amount_cents, reservation_id),
+        )
 
     def consume_reservation(
         self,

@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, SecretStr
@@ -19,6 +19,8 @@ from app.identity import (
     InvestorNotFound,
     VerificationConflict,
 )
+from app.ledger import IdempotencyConflict, InsufficientFunds, JournalEntry, LedgerService
+from app.trading import InsufficientShares, InvestorNotVerified, OrderNotFound, OrderService
 
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -34,12 +36,16 @@ identity_service = IdentityService(
     signing_secret=os.getenv("AUTH_SECRET", "").encode() or None,
     admin_emails=set(filter(None, os.getenv("ADMIN_EMAILS", "").split(","))),
 )
+ledger_service = LedgerService(DATABASE_PATH)
+order_service = OrderService(DATABASE_PATH, ledger_service)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_database(DATABASE_PATH)
     identity_service.initialize()
+    ledger_service.initialize()
+    order_service.initialize()
     logger.info("marketplace database initialized")
     yield
 
@@ -62,8 +68,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -77,6 +83,23 @@ class Credentials(BaseModel):
 class VerificationReview(BaseModel):
     kyc_status: Literal["approved", "rejected"]
     accreditation_status: Literal["approved", "rejected"]
+
+
+class FundsGrant(BaseModel):
+    amount_cents: int = Field(gt=0, le=100_000_000_000)
+
+
+class ShareGrant(BaseModel):
+    symbol: str = Field(min_length=1, max_length=12)
+    quantity: int = Field(gt=0, le=1_000_000)
+
+
+class OrderRequest(BaseModel):
+    symbol: str = Field(min_length=1, max_length=12)
+    side: Literal["buy", "sell"]
+    limit_price_cents: int = Field(gt=0, le=10_000_000_000)
+    quantity: int = Field(gt=0, le=1_000_000)
+    expires_in_hours: int = Field(default=24, ge=1, le=168)
 
 
 def current_investor(
@@ -212,6 +235,158 @@ def review_investor(
         raise HTTPException(status_code=403, detail=str(error)) from error
     except VerificationConflict as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.post("/api/admin/investors/{investor_id}/funds")
+def grant_simulated_funds(
+    investor_id: str,
+    payload: FundsGrant,
+    idempotency_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=120)
+    ],
+    actor: Annotated[Investor, Depends(administrator)],
+) -> dict[str, int | str]:
+    try:
+        target = identity_service.get_investor(investor_id)
+        if (
+            target.role != "investor"
+            or target.kyc_status != "approved"
+            or target.accreditation_status != "approved"
+        ):
+            raise HTTPException(status_code=409, detail="Investor must be verified before funding")
+        wallet_id = f"investor:{investor_id}:USD"
+        ledger_service.create_account(
+            "platform-cash", "Platform cash", normal_balance="debit", allow_overdraft=True
+        )
+        ledger_service.create_account(
+            wallet_id, "Investor simulated wallet", normal_balance="credit"
+        )
+        ledger_service.post_transaction(
+            f"admin-funding:{investor_id}:{idempotency_key}",
+            f"Simulated funds granted by administrator {actor.id}",
+            [
+                JournalEntry("platform-cash", "debit", payload.amount_cents),
+                JournalEntry(wallet_id, "credit", payload.amount_cents),
+            ],
+        )
+        return {
+            "investor_id": investor_id,
+            "balance_cents": ledger_service.balance_cents(wallet_id),
+            "available_cents": ledger_service.available_cents(wallet_id),
+        }
+    except InvestorNotFound as error:
+        raise HTTPException(status_code=404, detail="Investor not found") from error
+    except IdempotencyConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.post("/api/admin/investors/{investor_id}/positions")
+def grant_synthetic_shares(
+    investor_id: str,
+    payload: ShareGrant,
+    idempotency_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=120)
+    ],
+    actor: Annotated[Investor, Depends(administrator)],
+) -> dict[str, int | str]:
+    try:
+        return order_service.grant_shares(
+            actor.id,
+            investor_id,
+            payload.symbol,
+            payload.quantity,
+            f"share-grant:{actor.id}:{investor_id}:{idempotency_key}",
+        )
+    except InvestorNotFound as error:
+        raise HTTPException(status_code=404, detail="Investor not found") from error
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="Company or share position not found") from error
+    except (PermissionError, InvestorNotVerified) as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except (InsufficientShares, IdempotencyConflict) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/portfolio/balance")
+def portfolio_balance(
+    investor: Annotated[Investor, Depends(current_investor)],
+) -> dict[str, int]:
+    wallet_id = f"investor:{investor.id}:USD"
+    try:
+        return {
+            "balance_cents": ledger_service.balance_cents(wallet_id),
+            "available_cents": ledger_service.available_cents(wallet_id),
+        }
+    except KeyError:
+        return {"balance_cents": 0, "available_cents": 0}
+
+
+@app.get("/api/portfolio/positions")
+def portfolio_positions(
+    investor: Annotated[Investor, Depends(current_investor)],
+) -> dict[str, list[dict[str, object]]]:
+    return {"items": order_service.list_positions(investor.id)}
+
+
+@app.get("/api/orders")
+def investor_orders(
+    investor: Annotated[Investor, Depends(current_investor)],
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, list[dict[str, object]]]:
+    return {"items": order_service.list_orders(investor.id, limit=limit, offset=offset)}
+
+
+@app.post("/api/orders", status_code=201)
+def place_order(
+    payload: OrderRequest,
+    idempotency_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=120)
+    ],
+    investor: Annotated[Investor, Depends(current_investor)],
+) -> dict[str, object]:
+    try:
+        return order_service.place_order(
+            investor.id,
+            payload.symbol,
+            payload.side,
+            payload.limit_price_cents,
+            payload.quantity,
+            idempotency_key,
+            expires_in_hours=payload.expires_in_hours,
+        )
+    except InvestorNotVerified as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="Company or wallet not found") from error
+    except (InsufficientFunds, InsufficientShares, IdempotencyConflict) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.delete("/api/orders/{order_id}")
+def cancel_order(
+    order_id: str,
+    investor: Annotated[Investor, Depends(current_investor)],
+) -> dict[str, object]:
+    try:
+        return order_service.cancel_order(investor.id, order_id)
+    except OrderNotFound as error:
+        raise HTTPException(status_code=404, detail="Order not found") from error
+
+
+@app.get("/api/orders/{order_id}/trades")
+def order_trades(
+    order_id: str,
+    investor: Annotated[Investor, Depends(current_investor)],
+) -> dict[str, list[dict[str, object]]]:
+    try:
+        return {"items": order_service.list_trades(investor.id, order_id)}
+    except OrderNotFound as error:
+        raise HTTPException(status_code=404, detail="Order not found") from error
 
 
 @app.get("/api/companies")
