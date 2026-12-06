@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   WalletCards,
+  X,
 } from "lucide-react";
 
 type Company = {
@@ -36,6 +37,17 @@ type CompanyResponse = {
   offset: number;
 };
 
+type InvestorProfile = {
+  role: "investor" | "admin";
+  kyc_status: string;
+  accreditation_status: string;
+};
+
+type PortfolioPosition = {
+  company_symbol: string;
+  available_shares: number;
+};
+
 const apiBase = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 const formatPrice = (cents: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(cents / 100);
@@ -55,6 +67,17 @@ export default function MarketplacePage() {
   const [sort, setSort] = useState("valuation_desc");
   const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
   const [retry, setRetry] = useState(0);
+  const [selectedCompany, setSelectedCompany] = useState<Company | null>(null);
+  const [investor, setInvestor] = useState<InvestorProfile | null>(null);
+  const [availableCash, setAvailableCash] = useState<number | null>(null);
+  const [availableShares, setAvailableShares] = useState<number | null>(null);
+  const [orderSide, setOrderSide] = useState<"buy" | "sell">("buy");
+  const [orderQuantity, setOrderQuantity] = useState(1);
+  const [limitPrice, setLimitPrice] = useState(0);
+  const [orderBusy, setOrderBusy] = useState(false);
+  const [orderMessage, setOrderMessage] = useState("");
+  const [orderError, setOrderError] = useState("");
+  const [orderKey, setOrderKey] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -80,6 +103,79 @@ export default function MarketplacePage() {
     return () => controller.abort();
   }, [search, sector, sort, retry]);
 
+  useEffect(() => {
+    if (!selectedCompany) return;
+    let active = true;
+    fetch(`${apiBase}/api/auth/me`, { credentials: "include" })
+      .then(async (response) => response.ok ? response.json() as Promise<InvestorProfile> : null)
+      .then((profile) => { if (active) setInvestor(profile); })
+      .catch(() => { if (active) setInvestor(null); });
+    return () => { active = false; };
+  }, [selectedCompany]);
+
+  useEffect(() => {
+    if (!selectedCompany || !investor) return;
+    let active = true;
+    Promise.all([
+      fetch(`${apiBase}/api/portfolio/balance`, { credentials: "include" })
+        .then((response) => response.ok ? response.json() as Promise<{ available_cents: number }> : null),
+      fetch(`${apiBase}/api/portfolio/positions`, { credentials: "include" })
+        .then((response) => response.ok ? response.json() as Promise<{ items: PortfolioPosition[] }> : null),
+    ])
+      .then(([balance, positions]) => {
+        if (!active) return;
+        if (balance) setAvailableCash(balance.available_cents);
+        setAvailableShares(positions?.items.find((position) => position.company_symbol === selectedCompany.symbol)?.available_shares ?? 0);
+      })
+      .catch(() => { if (active) setAvailableCash(null); });
+    return () => { active = false; };
+  }, [selectedCompany, investor]);
+
+  function openCompany(company: Company) {
+    setSelectedCompany(company);
+    setInvestor(null);
+    setAvailableCash(null);
+    setAvailableShares(null);
+    setOrderSide("buy");
+    setOrderMessage("");
+    setOrderError("");
+    setOrderQuantity(1);
+    setLimitPrice(company.share_price_cents);
+    setOrderKey(null);
+  }
+
+  async function submitOrder() {
+    if (!selectedCompany) return;
+    setOrderBusy(true);
+    setOrderError("");
+    setOrderMessage("");
+    const requestKey = orderKey ?? globalThis.crypto.randomUUID();
+    setOrderKey(requestKey);
+    try {
+      const response = await fetch(`${apiBase}/api/orders`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
+        body: JSON.stringify({
+          symbol: selectedCompany.symbol,
+          side: orderSide,
+          limit_price_cents: limitPrice,
+          quantity: orderQuantity,
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail ?? "Unable to place order.");
+      setOrderMessage(result.status === "filled" ? "Your order filled." : `Your ${orderSide} limit order is open.`);
+      setOrderKey(null);
+      const balanceResponse = await fetch(`${apiBase}/api/portfolio/balance`, { credentials: "include" });
+      if (balanceResponse.ok) setAvailableCash((await balanceResponse.json()).available_cents);
+    } catch (error: unknown) {
+      setOrderError(error instanceof Error ? error.message : "Unable to place order.");
+    } finally {
+      setOrderBusy(false);
+    }
+  }
+
   const sectors = [
     "All sectors",
     "Aerospace",
@@ -101,8 +197,8 @@ export default function MarketplacePage() {
         <div className="workspace-label">INVESTOR WORKSPACE</div>
         <nav className="primary-nav" aria-label="Primary navigation">
           <a className="nav-item active" href="#market"><Compass size={17} /> Marketplace</a>
-          <a className="nav-item disabled" href="#portfolio" aria-disabled="true"><WalletCards size={17} /> Portfolio <span className="nav-soon">Soon</span></a>
-          <a className="nav-item disabled" href="#orders" aria-disabled="true"><ArrowDownWideNarrow size={17} /> Orders <span className="nav-soon">Soon</span></a>
+          <a className="nav-item" href="/portfolio"><WalletCards size={17} /> Portfolio</a>
+          <a className="nav-item" href="/portfolio#orders"><ArrowDownWideNarrow size={17} /> Orders</a>
         </nav>
         <div className="sidebar-bottom">
           <div className="simulation-note"><ShieldCheck size={17} /><span>Simulated environment</span><BadgeCheck size={14} /></div>
@@ -151,7 +247,7 @@ export default function MarketplacePage() {
                   <div className="company-sector"><span>{company.sector}</span><small>{company.last_funding_round} <i>·</i> Founded {company.founded_year}</small></div>
                   <div className="company-metric"><span className="metric-label">INDICATIVE SHARE PRICE</span><strong>{formatPrice(company.share_price_cents)}</strong><small className={company.price_change_bps >= 0 ? "positive" : "negative"}>{company.price_change_bps >= 0 ? "+" : ""}{(company.price_change_bps / 100).toFixed(2)}% <span>vs. last round</span></small></div>
                   <div className="company-metric valuation"><span className="metric-label">INDICATIVE VALUATION</span><strong>{formatValuation(company.valuation_usd)}</strong><small>{company.available_shares.toLocaleString()} shares shown</small></div>
-                  <button className="company-action" aria-label={`View ${company.name}`} title={`View ${company.name}`}><ArrowUpRight size={17} /></button>
+                  <button className="company-action" aria-label={`View ${company.name}`} title={`View ${company.name}`} onClick={() => openCompany(company)}><ArrowUpRight size={17} /></button>
                 </article>
               ))}
             </div>
@@ -160,6 +256,50 @@ export default function MarketplacePage() {
           <footer className="market-footnote"><ShieldCheck size={15} /><p>All companies, prices, valuations, and share availability shown are synthetic. Indicative prices are illustrative only and are not offers, quotes, or recommendations.</p></footer>
         </div>
       </section>
+
+      {selectedCompany && (
+        <div className="company-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedCompany(null); }}>
+          <section className="company-dialog" role="dialog" aria-modal="true" aria-labelledby="company-dialog-title">
+            <header className="company-dialog-header">
+              <div><p className="eyebrow">{selectedCompany.symbol} · {selectedCompany.sector.toUpperCase()}</p><h2 id="company-dialog-title">{selectedCompany.name}</h2></div>
+              <button className="icon-button" onClick={() => setSelectedCompany(null)} aria-label="Close company details"><X size={17} /></button>
+            </header>
+            <p className="company-dialog-description">{selectedCompany.description}</p>
+            <div className="company-dialog-facts">
+              <div><span>HEADQUARTERS</span><strong>{selectedCompany.headquarters}</strong></div>
+              <div><span>LAST FUNDING ROUND</span><strong>{selectedCompany.last_funding_round}</strong></div>
+              <div><span>INDICATIVE VALUATION</span><strong>{formatValuation(selectedCompany.valuation_usd)}</strong></div>
+              <div><span>INDICATIVE SHARE PRICE</span><strong>{formatPrice(selectedCompany.share_price_cents)}</strong></div>
+            </div>
+            <div className="order-ticket">
+              <div className="order-ticket-heading"><div><h3>{orderSide === "buy" ? "Buy limit order" : "Sell limit order"}</h3><p>Simulated execution · Limit price only</p></div><span className={`ticket-side ${orderSide}`}>{orderSide.toUpperCase()}</span></div>
+              {!investor ? (
+                <div className="ticket-gate"><p>Sign in to place a simulated order.</p><a className="primary-action" href="/onboarding">Sign in</a></div>
+              ) : investor.role !== "investor" || investor.kyc_status !== "approved" || investor.accreditation_status !== "approved" ? (
+                <div className="ticket-gate"><p>Both simulated verification checks must be approved before trading.</p><a className="primary-action" href="/onboarding">View account</a></div>
+              ) : (
+                <>
+                  <div className="order-side-segment" role="group" aria-label="Order side">
+                    <button className={orderSide === "buy" ? "selected" : ""} onClick={() => { setOrderSide("buy"); setOrderKey(null); setOrderError(""); setOrderMessage(""); }} aria-pressed={orderSide === "buy"}>Buy</button>
+                    <button className={orderSide === "sell" ? "selected" : ""} onClick={() => { setOrderSide("sell"); setOrderKey(null); setOrderError(""); setOrderMessage(""); }} aria-pressed={orderSide === "sell"}>Sell</button>
+                  </div>
+                  <div className="ticket-fields">
+                    <label>Limit price <span>USD cents</span><input type="number" min="1" max="10000000000" step="1" value={limitPrice} onChange={(event) => { setLimitPrice(Number(event.target.value)); setOrderKey(null); }} /></label>
+                    <label>Quantity <span>Shares</span><input type="number" min="1" max={orderSide === "sell" ? availableShares ?? 0 : 1000000} step="1" value={orderQuantity} onChange={(event) => { setOrderQuantity(Number(event.target.value)); setOrderKey(null); }} /></label>
+                  </div>
+                  <div className="ticket-estimate"><span>{orderSide === "buy" ? "Maximum cash reservation" : "Shares reserved"}</span><strong>{orderSide === "buy" ? formatPrice(limitPrice * orderQuantity) : orderQuantity.toLocaleString()}</strong></div>
+                  {orderSide === "buy" && availableCash !== null && <p className="ticket-available">Available cash: {formatPrice(availableCash)}</p>}
+                  {orderSide === "sell" && availableShares !== null && <p className="ticket-available">Available shares: {availableShares.toLocaleString()}</p>}
+                  {orderError && <p className="form-message error-message" role="alert">{orderError}</p>}
+                  {orderMessage && <p className="form-message success-message" role="status">{orderMessage} <a href="/portfolio">View portfolio</a></p>}
+                  <button className="primary-action" onClick={submitOrder} disabled={orderBusy || limitPrice < 1 || orderQuantity < 1 || (orderSide === "sell" && (availableShares === null || orderQuantity > availableShares))}>{orderBusy ? "Submitting..." : `Place ${orderSide} order`}</button>
+                </>
+              )}
+            </div>
+            <p className="dialog-disclaimer">Synthetic company information and prices only. No real securities or funds.</p>
+          </section>
+        </div>
+      )}
     </main>
   );
 }

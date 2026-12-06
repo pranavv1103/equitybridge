@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
@@ -10,6 +11,7 @@ from app.ledger import (
     LedgerService,
     UnbalancedTransaction,
 )
+from app.database import connect
 
 
 def funded_ledger(tmp_path) -> LedgerService:
@@ -41,6 +43,36 @@ def test_posted_journal_is_balanced_and_idempotent(tmp_path) -> None:
 
     assert replay_id == first_id
     assert ledger.balance_cents("investor-1") == 8_750
+
+
+def test_transaction_scoped_posting_rolls_back_with_caller_transaction(tmp_path) -> None:
+    ledger = funded_ledger(tmp_path)
+    entries = [
+        JournalEntry("investor-1", "debit", 1_000),
+        JournalEntry("platform-cash", "credit", 1_000),
+    ]
+
+    with closing(connect(ledger.database_path)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        ledger.post_transaction_in_transaction(
+            connection, "caller-rollback", "Caller-owned transaction", entries
+        )
+        connection.rollback()
+
+    assert ledger.balance_cents("investor-1") == 10_000
+
+
+def test_transaction_scoped_reservation_rolls_back_with_caller_transaction(tmp_path) -> None:
+    ledger = funded_ledger(tmp_path)
+
+    with closing(connect(ledger.database_path)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        ledger.reserve_in_transaction(
+            connection, "investor-1", 2_500, "caller-reservation"
+        )
+        connection.rollback()
+
+    assert ledger.available_cents("investor-1") == 10_000
 
 
 def test_idempotency_key_cannot_be_reused_for_different_entries(tmp_path) -> None:

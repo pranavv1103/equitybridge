@@ -60,3 +60,20 @@ def test_cors_allows_alternate_local_frontend_port() -> None:
 
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "http://localhost:3001"
+
+
+def test_cors_preflight_allows_idempotent_order_requests() -> None:
+    with TestClient(app) as client:
+        response = client.options(
+            "/api/orders",
+            headers={
+                "Origin": "http://localhost:3001",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type,idempotency-key",
+            },
+        )
+
+    assert response.status_code == 200
+    allowed_headers = response.headers["access-control-allow-headers"].lower()
+    assert "idempotency-key" in allowed_headers
+    assert "authorization" in allowed_headers
